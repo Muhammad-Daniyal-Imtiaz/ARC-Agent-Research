@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from agents.model.factory import create_arc_chat_model
 from agents.model.native_openai import generate_text
-from agents.model.retries import MODEL_MAX_RETRIES, retryable_model_error
+from agents.model.retries import model_max_retries, retryable_model_error
 
 
 class Record(BaseModel):
@@ -497,9 +497,9 @@ async def ask_with_reads(model: str | object, system: str, task: dict[str, Any],
             if not retryable_model_error(exc):
                 raise
             if transport_budget is not None:
-                transport_budget["retries"] = MODEL_MAX_RETRIES
+                transport_budget["retries"] = model_max_retries()
             raise ModelTransportExhausted(
-                f"Model request retry budget exhausted ({MODEL_MAX_RETRIES} retries): {exc}") from exc
+                f"Model request retry budget exhausted ({model_max_retries()} retries): {exc}") from exc
         files = list(getattr(response, "read_files", []))
         names = list(getattr(response, "read_shared", []))
         groups = list(getattr(response, "read_shared_groups", []))

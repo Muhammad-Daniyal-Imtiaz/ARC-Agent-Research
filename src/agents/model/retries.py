@@ -3,32 +3,165 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
+import time
 from typing import Any, Awaitable, Callable, TypeVar
 
 from openai import APIConnectionError, APIStatusError
 
-MODEL_MAX_RETRIES = 10
+DEFAULT_MODEL_TIMEOUT_SECONDS = 300.0
+DEFAULT_MODEL_TOTAL_TIMEOUT_SECONDS = 900.0
+DEFAULT_MODEL_MAX_RETRIES = 3
+DEFAULT_MODEL_RETRY_BACKOFF_SECONDS = 2.0
+DEFAULT_MODEL_RETRY_BACKOFF_MAX_SECONDS = 30.0
 Result = TypeVar("Result")
 
 
+def _env_number(name: str, default: float, *, minimum: float, maximum: float) -> float:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        logging.getLogger(__name__).warning(
+            "%s=%r is not numeric; using default %s", name, raw, default)
+        return default
+    if not minimum <= value <= maximum:
+        logging.getLogger(__name__).warning(
+            "%s=%s is outside [%s, %s]; using default %s", name, value, minimum, maximum, default)
+        return default
+    return value
+
+
+def model_timeout_seconds() -> float:
+    """Per-attempt model request timeout; bounds every single transport attempt."""
+    return _env_number(
+        "ARC_MODEL_TIMEOUT_SECONDS", DEFAULT_MODEL_TIMEOUT_SECONDS, minimum=1.0, maximum=3600.0)
+
+
+def model_total_timeout_seconds() -> float:
+    """Wall-clock budget for one logical model request, including all retries."""
+    return _env_number(
+        "ARC_MODEL_TOTAL_TIMEOUT_SECONDS", DEFAULT_MODEL_TOTAL_TIMEOUT_SECONDS,
+        minimum=1.0, maximum=14400.0)
+
+
+def model_max_retries() -> int:
+    """Retries after the first attempt for timeout/connection/429/5xx failures."""
+    return int(_env_number(
+        "ARC_MODEL_MAX_RETRIES", DEFAULT_MODEL_MAX_RETRIES, minimum=0, maximum=20))
+
+
+def retry_backoff_seconds(attempt: int) -> float:
+    base = _env_number(
+        "ARC_MODEL_RETRY_BACKOFF_SECONDS", DEFAULT_MODEL_RETRY_BACKOFF_SECONDS,
+        minimum=0.0, maximum=60.0)
+    cap = _env_number(
+        "ARC_MODEL_RETRY_BACKOFF_MAX_SECONDS", DEFAULT_MODEL_RETRY_BACKOFF_MAX_SECONDS,
+        minimum=base, maximum=300.0)
+    return min(base * (2 ** attempt), cap)
+
+
 def retryable_model_error(exc: BaseException) -> bool:
+    # asyncio.wait_for raises TimeoutError with the cancelled inner task attached
+    # as __cause__; the timeout itself is the retryable signal.
+    if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
+        return True
     original = getattr(exc, "original", None) or exc.__cause__ or exc
-    return isinstance(original, (APIConnectionError, TimeoutError)) or (
-        isinstance(original, APIStatusError)
-        and (original.status_code in {408, 409, 429} or original.status_code >= 500))
+    if isinstance(original, (TimeoutError, asyncio.TimeoutError, APIConnectionError)):
+        return True
+    return isinstance(original, APIStatusError) and (
+        original.status_code in {408, 409, 429} or original.status_code >= 500)
 
 
-async def retry_model_call(call: Callable[[], Awaitable[Result]]) -> Result:
-    """For injected transports; native SDK clients implement the same policy."""
-    for attempt in range(MODEL_MAX_RETRIES + 1):
+def _retry_after_seconds(exc: BaseException) -> float | None:
+    original = getattr(exc, "original", None) or exc.__cause__ or exc
+    response = getattr(original, "response", None)
+    headers = getattr(response, "headers", None)
+    if not headers:
+        return None
+    raw = headers.get("retry-after") or headers.get("Retry-After")
+    if not raw:
+        return None
+    try:
+        return max(0.0, float(raw))
+    except (TypeError, ValueError):
+        return None
+
+
+def log_model_event(
+    message: str,
+    *,
+    stage: str = "MODEL",
+    workspace_root: str | None = None,
+    status: str | None = None,
+) -> None:
+    """Write model lifecycle events to the workspace debug log and terminal."""
+    try:
+        from core.cli import cli_log
+        cli_log("Model", f"{stage}: {message}", status, workspace_root=workspace_root)
+    except Exception:  # never let diagnostics break a model request
+        logging.getLogger(__name__).log(
+            logging.ERROR if status == "error" else logging.INFO, "%s: %s", stage, message)
+
+
+async def retry_model_call(
+    call: Callable[[], Awaitable[Result]],
+    *,
+    stage: str = "MODEL",
+    workspace_root: str | None = None,
+    max_retries: int | None = None,
+    attempt_timeout: float | None = None,
+    total_timeout: float | None = None,
+) -> Result:
+    """Run a model transport call with an explicit per-attempt and total watchdog."""
+    retries = model_max_retries() if max_retries is None else max(0, int(max_retries))
+    per_attempt = model_timeout_seconds() if attempt_timeout is None else max(0.0, float(attempt_timeout))
+    total = model_total_timeout_seconds() if total_timeout is None else max(0.0, float(total_timeout))
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + total
+    for attempt in range(retries + 1):
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            message = f"model request exceeded total timeout of {total:g}s before attempt {attempt + 1}"
+            log_model_event(message, stage=stage, workspace_root=workspace_root, status="error")
+            raise TimeoutError(message)
+        budget = min(per_attempt, remaining) if per_attempt > 0 else remaining
+        started = time.monotonic()
         try:
+            if budget > 0:
+                return await asyncio.wait_for(call(), timeout=budget)
             return await call()
         except Exception as exc:
-            if not retryable_model_error(exc) or attempt == MODEL_MAX_RETRIES:
+            elapsed = time.monotonic() - started
+            retryable = retryable_model_error(exc)
+            detail = f"{type(exc).__name__}: {str(exc)}".replace("\n", " ")[:600]
+            if not retryable:
+                log_model_event(
+                    f"request failed after {elapsed:.1f}s (non-retryable): {detail}",
+                    stage=stage, workspace_root=workspace_root, status="error")
                 raise
-            logging.getLogger(__name__).warning(
-                "Model request failed; retry %s/%s: %s", attempt + 1, MODEL_MAX_RETRIES, exc)
-            await asyncio.sleep(min(0.5 * 2 ** attempt, 8))
+            if attempt == retries:
+                log_model_event(
+                    f"request failed after {attempt + 1} attempt(s) and {elapsed:.1f}s "
+                    f"(retry budget exhausted): {detail}",
+                    stage=stage, workspace_root=workspace_root, status="error")
+                raise
+            delay = _retry_after_seconds(exc)
+            if delay is None:
+                delay = retry_backoff_seconds(attempt)
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                message = f"model request exceeded total timeout of {total:g}s after attempt {attempt + 1}"
+                log_model_event(message, stage=stage, workspace_root=workspace_root, status="error")
+                raise TimeoutError(message) from exc
+            delay = min(delay, remaining)
+            log_model_event(
+                f"request attempt {attempt + 1}/{retries + 1} failed after {elapsed:.1f}s; "
+                f"retrying in {delay:.1f}s: {detail}",
+                stage=stage, workspace_root=workspace_root, status="warning")
+            await asyncio.sleep(delay)
     raise AssertionError("Unreachable")
 
 

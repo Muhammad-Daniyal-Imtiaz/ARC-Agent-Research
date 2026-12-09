@@ -4,12 +4,16 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 import openai
-from agents.model.retries import MODEL_MAX_RETRIES, retry_model_call, without_sdk_retries
+from agents.model.retries import (
+    log_model_event, model_max_retries, model_timeout_seconds,
+    retry_model_call, without_sdk_retries,
+)
 
 from agents.model.openai_api_adapter import (
     normalize_model_api_exception, resolve_openai_adapter_config,
@@ -23,7 +27,11 @@ class NativeOpenAIModel:
     async def generate(self, messages: list[dict[str, Any]], *, stage: str = "MODEL",
                        workspace_root: str | Path | None = None) -> str:
         config = self.config
-        kwargs: dict[str, Any] = {"max_retries": MODEL_MAX_RETRIES}
+        timeout = model_timeout_seconds()
+        retries = model_max_retries()
+        # Retries and timeouts are owned by retry_model_call so every attempt is
+        # logged and bounded; the SDK must not retry secretly underneath it.
+        kwargs: dict[str, Any] = {"max_retries": 0, "timeout": timeout}
         if config.api_key:
             kwargs["api_key"] = config.api_key
         if config.base_url:
@@ -32,6 +40,12 @@ class NativeOpenAIModel:
         # when installed.
         transport = getattr(openai, "DefaultAsyncHttpx2Client", openai.DefaultAsyncHttpxClient)
         kwargs["http_client"] = transport()
+        started = time.monotonic()
+        log_root = str(workspace_root) if workspace_root else None
+        log_model_event(
+            f"request start model={config.model_name} mode={config.api_mode} "
+            f"attempts={retries + 1} per_attempt_timeout={timeout:g}s",
+            stage=stage, workspace_root=log_root)
         try:
             async with openai.AsyncOpenAI(**kwargs) as client:
                 effort = os.getenv("ARC_OPENAI_REASONING_EFFORT", "").strip()
@@ -43,7 +57,9 @@ class NativeOpenAIModel:
                         options["extra_body"] = {"thinking": {"type": "disabled"}}
                     request = dict(model=config.model_name, messages=messages, stream=False, **options)
                     log_path = _log_input(stage, workspace_root, request, config.api_mode, config.base_url)
-                    response = await client.chat.completions.create(**request)
+                    response = await retry_model_call(
+                        lambda: client.chat.completions.create(**request),
+                        stage=stage, workspace_root=log_root)
                     _log_output(log_path, response, stage=stage)
                     if not response.choices:
                         raise ValueError("Model returned no chat completion choices")
@@ -54,18 +70,29 @@ class NativeOpenAIModel:
                         raise ValueError(f"Model output truncated (finish_reason=length); inspect {log_path}")
                     if not message.content:
                         raise ValueError(f"Model returned empty content; inspect {log_path}")
+                    log_model_event(
+                        f"request complete in {time.monotonic() - started:.1f}s",
+                        stage=stage, workspace_root=log_root)
                     return message.content
                 options = {"reasoning": {"effort": effort}} if effort else {}
                 request = dict(model=config.model_name, input=messages, stream=False, **options)
                 log_path = _log_input(stage, workspace_root, request, config.api_mode, config.base_url)
-                response = await client.responses.create(**request)
+                response = await retry_model_call(
+                    lambda: client.responses.create(**request),
+                    stage=stage, workspace_root=log_root)
                 _log_output(log_path, response, stage=stage)
                 if isinstance(response, str):
+                    log_model_event(
+                        f"request complete in {time.monotonic() - started:.1f}s",
+                        stage=stage, workspace_root=log_root)
                     return _sse_text(response)
                 if response.status == "incomplete":
                     raise ValueError(f"Model output incomplete: {response.incomplete_details}; inspect {log_path}")
                 if not response.output_text:
                     raise ValueError(f"Model returned empty output; inspect {log_path}")
+                log_model_event(
+                    f"request complete in {time.monotonic() - started:.1f}s",
+                    stage=stage, workspace_root=log_root)
                 return response.output_text
         except Exception as exc:
             wrapped = normalize_model_api_exception(exc, api_mode=config.api_mode, model=config.model_name)
@@ -146,7 +173,10 @@ async def generate_text(model: Any, messages: list[dict[str, Any]], *, stage: st
     log_path = _log_input(stage, workspace_root, {"model": getattr(model, "model_name", type(model).__name__),
                                      "messages": messages}, "injected")
     model = without_sdk_retries(model)
-    response = await retry_model_call(lambda: model.ainvoke(messages))
+    log_root = str(workspace_root) if workspace_root else None
+    response = await retry_model_call(
+        lambda: model.ainvoke(messages),
+        stage=stage, workspace_root=log_root)
     _log_output(log_path, response, stage=stage)
     content = response.content
     if isinstance(content, str):

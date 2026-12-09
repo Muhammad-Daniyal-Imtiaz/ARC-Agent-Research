@@ -774,6 +774,113 @@ async def _prepare_e2e_database(workspace_path: str, runtime_env: dict[str, str]
     return _extract_exit_code(prepare_output) == 0, prepare_output
 
 
+_PLAYWRIGHT_REQUIRED_BROWSERS = {"chromium", "chromium-headless-shell"}
+
+
+def _playwright_install_locations(output: str) -> dict[str, str]:
+    """Parse `playwright install --dry-run` into browser name -> install path."""
+    locations: dict[str, str] = {}
+    current = ""
+    for raw_line in (output or "").splitlines():
+        line = raw_line.strip()
+        if line.startswith("browser:"):
+            parts = line.split(":", 1)[1].strip().split()
+            current = parts[0].lower() if parts else ""
+        elif current and line.startswith("Install location:"):
+            location = line.split(":", 1)[1].strip()
+            if location:
+                locations[current] = location
+            current = ""
+    return locations
+
+
+def _playwright_browser_installed(location: str) -> bool:
+    path = Path(location)
+    if not path.is_dir():
+        return False
+    if (path / "INSTALLATION_COMPLETE").is_file():
+        return True
+    try:
+        return any(path.iterdir())
+    except OSError:
+        return False
+
+
+async def _preflight_playwright(workspace_path: str) -> tuple[bool, str]:
+    """Verify runner and Chromium browsers before starting the E2E stack."""
+    backend_path = os.path.join(workspace_path, "backend")
+    runner = Path(backend_path) / "node_modules" / "@playwright" / "test" / "package.json"
+    if not runner.is_file():
+        return False, (
+            "Playwright runner is missing from backend/node_modules/@playwright/test. "
+            "Run `npm install` in backend/ so the E2E harness can start."
+        )
+
+    dry_run = await _execute_web_test_command(
+        "npx playwright install --dry-run", cwd=backend_path, timeout=60.0)
+    if _extract_exit_code(dry_run) != 0:
+        lowered = dry_run.lower()
+        if "unknown option" in lowered or "unknown command" in lowered:
+            return True, (
+                "Playwright runner is available; this Playwright version does not "
+                "support `install --dry-run`, so browser presence was not checked."
+            )
+        return False, (
+            "Playwright preflight could not query browser install locations. "
+            "Check that `npx playwright --version` works in backend/.\n\n"
+            f"{dry_run}"
+        )
+
+    locations = _playwright_install_locations(dry_run)
+    required = {name: path for name, path in locations.items()
+                if name in _PLAYWRIGHT_REQUIRED_BROWSERS}
+    if not required:
+        return True, (
+            "Playwright runner is available; browser install paths were not reported "
+            "by this Playwright version, so no browser check was possible."
+        )
+
+    missing = {name: path for name, path in required.items()
+               if not _playwright_browser_installed(path)}
+    if not missing:
+        return True, (
+            "Playwright preflight passed: runner and Chromium browsers are installed: "
+            + ", ".join(sorted(required)))
+
+    detail = "\n".join(f"- {name}: {path}" for name, path in sorted(missing.items()))
+    if os.getenv("ARC_PLAYWRIGHT_AUTO_INSTALL", "1").strip().lower() in {"0", "false", "no", "off"}:
+        return False, (
+            "Playwright browser(s) required for E2E are missing:\n"
+            f"{detail}\n\n"
+            "Run `npx playwright install chromium` in backend/, or unset "
+            "ARC_PLAYWRIGHT_AUTO_INSTALL=0 to let the runner install them automatically."
+        )
+
+    install_output = await _execute_web_test_command(
+        "npx playwright install " + " ".join(sorted(missing)),
+        cwd=backend_path,
+        timeout=600.0,
+    )
+    if _extract_exit_code(install_output) != 0:
+        return False, (
+            "Playwright browser installation failed:\n"
+            f"{detail}\n\n{install_output}"
+        )
+
+    still_missing = {name: path for name, path in required.items()
+                     if not _playwright_browser_installed(path)}
+    if still_missing:
+        return False, (
+            "Playwright reported a successful install but these browser(s) are still missing:\n"
+            + "\n".join(f"- {name}: {path}" for name, path in sorted(still_missing.items()))
+            + f"\n\n{install_output}"
+        )
+    return True, (
+        "Playwright preflight installed missing browser(s): "
+        + ", ".join(sorted(missing)) + f"\n{install_output[-4000:]}"
+    )
+
+
 async def _start_backend_runtime(
     workspace_path: str,
     runtime_env: dict[str, str],
@@ -992,6 +1099,7 @@ class WebAppType(AppTypeHandler):
             await self._log("System", "Installing frontend dependencies. This might take a moment...")
             await run_npm_install(frontend_path, self.log_cb)
         self._installed_manifests = self._dependency_manifest_hashes()
+        self._playwright_ready = False
 
     def _dependency_manifest_hashes(self) -> dict[str, str]:
         result = {}
@@ -1013,6 +1121,17 @@ class WebAppType(AppTypeHandler):
                 await run_npm_install(target, self.log_cb)
                 installed[folder] = digest
                 self._installed_manifests = installed
+                self._playwright_ready = False
+
+    async def _ensure_playwright_ready(self) -> tuple[bool, str]:
+        """Fail fast with actionable evidence when the E2E harness cannot start."""
+        if getattr(self, "_playwright_ready", False):
+            return True, "Playwright preflight already passed for this dependency set."
+        ok, detail = await _preflight_playwright(self.workspace_path)
+        if ok:
+            self._playwright_ready = True
+        await self._log("System", detail, "ok" if ok else "error")
+        return ok, detail
 
     async def _configure_application_port(self) -> None:
         """Persist the CLI port as the scaffold default, preserving env overrides."""
@@ -1122,6 +1241,13 @@ class WebAppType(AppTypeHandler):
         result_body = ""
 
         if normalized_type == "e2e":
+            playwright_ready, playwright_detail = await self._ensure_playwright_ready()
+            if not playwright_ready:
+                return _prepend_test_execution_header(
+                    execution,
+                    "Exit Code: 1\nPlaywright preflight failed before E2E startup.\n\n"
+                    f"=== Playwright Preflight ===\n{playwright_detail}",
+                )
             e2e_runtime_env = _build_e2e_runtime_env(
                 self.workspace_path,
                 [execution.get("resolved_test_file", "")],
@@ -1268,6 +1394,14 @@ class WebAppType(AppTypeHandler):
             batch_exit_code = 0 if exit_codes and all(code == 0 for code in exit_codes) else 1
             body = f"Exit Code: {batch_exit_code}\n\n" + "\n\n".join(sections)
             return _prepend_group_execution_header(execution, body)
+
+        playwright_ready, playwright_detail = await self._ensure_playwright_ready()
+        if not playwright_ready:
+            return _prepend_group_execution_header(
+                execution,
+                "Exit Code: 1\nPlaywright preflight failed before E2E startup.\n\n"
+                f"=== Playwright Preflight ===\n{playwright_detail}",
+            )
 
         build_ok, frontend_build_output = await self._ensure_frontend_dist()
         if not build_ok:

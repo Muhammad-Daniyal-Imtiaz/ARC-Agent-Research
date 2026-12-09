@@ -133,6 +133,14 @@ VISUAL_MODEL=
 
 # Optional: Debug mode
 ARC_DEBUG=0
+
+# Optional: model request watchdog (defaults shown)
+ARC_MODEL_TIMEOUT_SECONDS=300
+ARC_MODEL_TOTAL_TIMEOUT_SECONDS=900
+ARC_MODEL_MAX_RETRIES=3
+
+# Optional: auto-install missing Playwright browsers before E2E (default: 1)
+ARC_PLAYWRIGHT_AUTO_INSTALL=1
 ```
 
 **Validate configuration:**
@@ -216,6 +224,21 @@ ARC supports two OpenAI-compatible API modes, configured via `ARC_OPENAI_API_MOD
 - `responses` - Uses `/v1/responses` endpoint for models that support it
 
 Set this in your `.env` file (see Configuration section above).
+
+#### Model request watchdog
+
+Every model call is bounded so a stalled provider cannot silently hang a compilation stage:
+
+- `ARC_MODEL_TIMEOUT_SECONDS` (default `300`) limits one transport attempt.
+- `ARC_MODEL_TOTAL_TIMEOUT_SECONDS` (default `900`) limits the whole request, retries included.
+- `ARC_MODEL_MAX_RETRIES` (default `3`) controls retries after the first attempt for timeout, connection, `429` and `5xx` failures.
+- `ARC_MODEL_RETRY_BACKOFF_SECONDS` / `ARC_MODEL_RETRY_BACKOFF_MAX_SECONDS` (defaults `2` / `30`) control backoff.
+
+Each start, retry and terminal failure is written to the workspace `.arc/debug.log` under the `[Model]` tag, including elapsed time and the timeout/retry settings in effect.
+
+#### E2E preflight
+
+Before an E2E run, ARC verifies that `@playwright/test` and the Chromium browsers are installed. Missing browsers are installed automatically unless `ARC_PLAYWRIGHT_AUTO_INSTALL=0`; failures report the missing browser paths and the exact remediation command instead of looping through code-repair rounds.
 
 
 ## Visualization
