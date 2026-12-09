@@ -635,7 +635,7 @@ class WorkflowPhaseRunner:
                     {"node": node_id,
                      **{key: value for key, value in report.items() if key != "output"}},
                 )
-                if report["pass_rate"] < 1.0:
+                if report["total"] and report["pass_rate"] < 1.0:
                     await self._log(
                         "TestDrivenDeveloper",
                         f"flow> official bench {node_id}: "
