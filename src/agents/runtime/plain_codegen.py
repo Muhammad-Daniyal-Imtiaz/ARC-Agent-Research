@@ -761,9 +761,18 @@ def apply_edits(root: Path, edits: CodeEdits, sources: dict[str, str],
             if not isinstance(before, dict) or not isinstance(after, dict):
                 raise ValueError("package.json must be an object")
             fields = {"dependencies", "devDependencies"}
-            if {key: value for key, value in before.items() if key not in fields} != {
-                    key: value for key, value in after.items() if key not in fields}:
-                raise ValueError("Dependency repair may only modify dependencies/devDependencies; preserve scripts and other fields")
+            preserved = {key: value for key, value in before.items() if key not in fields}
+            incoming = {key: value for key, value in after.items() if key not in fields}
+            if incoming != preserved:
+                changed = sorted(key for key in set(preserved) | set(incoming)
+                                 if preserved.get(key) != incoming.get(key))
+                raise ValueError(
+                    "Dependency edits may only change dependencies/devDependencies. "
+                    f"These fields changed and must be restored verbatim: {changed}. "
+                    "Re-emit package.json with only dependency version changes. "
+                    "If the failure is a missing browser binary, missing executable or a "
+                    "port that is already bound, that is an ENVIRONMENT problem: do not "
+                    "edit package.json and do not add @playwright/test to fix it.")
             for field in fields:
                 values = after.get(field, {})
                 if not isinstance(values, dict) or any(not isinstance(k, str) or not isinstance(v, str) or not v.strip()

@@ -146,3 +146,24 @@ def _extract_labeled_section(output: str, label: str) -> str:
     pattern = rf"=== {re.escape(label)} ===\r?\n(.*?)(?=\r?\n=== |\Z)"
     match = re.search(pattern, output or "", re.DOTALL)
     return match.group(1).strip() if match else ""
+
+
+_ENV_BLOCKERS = (
+    (re.compile(r"Executable doesn't exist at .*ms-playwright"),
+     "Playwright browser binary missing"),
+    (re.compile(r"Looks like Playwright Test or Playwright was just installed"),
+     "Playwright browser binary missing"),
+    (re.compile(r"Cannot find module '(?:@playwright/test|express|sqlite3|playwright)'"),
+     "Node dependency missing"),
+    (re.compile(r"\bEADDRINUSE\b"), "Port already in use"),
+    (re.compile(r"npm ERR! code EAI_AGAIN"), "Registry unreachable"),
+)
+
+
+def environment_blocker(output: str) -> str:
+    """Reason when the failure is environmental and cannot be repaired by editing code."""
+    text = output or ""
+    for pattern, reason in _ENV_BLOCKERS:
+        if pattern.search(text):
+            return reason
+    return ""

@@ -88,13 +88,33 @@ per-test overrides or long setup chains.
 """
 
 
+BENCH_DOM_CONTRACT = """
+### ARC-Bench keep DOM contract (authoritative)
+The official benchmark helpers query this DOM. Generated UI and generated specs
+must target the same contract, and should satisfy the widest accepted branch.
+
+Element | Required DOM
+Sidebar | getByRole('navigation', { name: 'Sidebar', exact: true }) - must contain actions Notes and Trash, must not contain Take a note
+Sidebar actions | button / link / menuitem / tab with accessible name exactly Notes, Reminders, Trash
+Toggle | exactly one control named Toggle sidebar | Expand sidebar | Collapse sidebar; aria-expanded must be a single element's attribute, or exactly one of Expand/Collapse present - never both at once
+Collapsed text | sidebar.getByText('Notes') visible-count must be 0 - remove the node or hide it, do not rely on opacity/size
+Search | getByRole('searchbox', { name: 'Search', exact: true })
+Note editor | a form, dialog or [role="dialog"] containing textbox Title and textbox Content and a button named Close - no separate Save
+Pin on create | checkbox or switch named exactly Pin note, inside that editor
+Section | region/group named exactly Pinned notes / Other notes, or a section/aside/main/div/fieldset containing that exact heading, innermost, excluding header/footer/nav
+Note item | region/group named with the note title, or article/li/tr/[role=article]/[role=listitem]/[role=row] containing the exact title
+Notification | role="status" or role="alert" whose text is exactly e.g. Note deleted (+ optional Undo)
+Current page | aria-current="page" on the selected sidebar action
+"""
+
+
 def testing_guidance(app_type: str, test_types: list[str] | None = None) -> str:
     """Initial generation has no chosen layers; concrete examples follow selection."""
     if app_type != "web":
         return ""
     layers = {str(kind).strip().lower().replace("_", "").replace("-", "") for kind in test_types or []}
     if not layers:
-        return E2E_CONNECTIVITY_POLICY + "\nWeb runner conventions: Vitest uses explicit ESM imports for Unit/Integration; " \
+        return BENCH_DOM_CONTRACT + E2E_CONNECTIVITY_POLICY + "\nWeb runner conventions: Vitest uses explicit ESM imports for Unit/Integration; " \
             "Playwright E2E uses @playwright/test and relative navigation with configured baseURL. " \
             "Use the supplied isolated database harness for persistence tests.\n"
     parts = []
@@ -102,4 +122,4 @@ def testing_guidance(app_type: str, test_types: list[str] | None = None) -> str:
         parts.append(VITEST_EXAMPLE)
     if layers & {"e2e", "endtoend"}:
         parts.append(PLAYWRIGHT_EXAMPLE)
-    return E2E_CONNECTIVITY_POLICY + "\n".join(parts)
+    return BENCH_DOM_CONTRACT + E2E_CONNECTIVITY_POLICY + "\n".join(parts)

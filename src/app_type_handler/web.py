@@ -794,16 +794,27 @@ def _playwright_install_locations(output: str) -> dict[str, str]:
     return locations
 
 
-def _playwright_browser_installed(location: str) -> bool:
+_PLAYWRIGHT_BROWSER_EXECUTABLES = {
+    "chromium": ("chrome-win64/chrome.exe", "chrome-linux/chrome",
+                 "chrome-mac/Chromium.app/Contents/MacOS/Chromium"),
+    "chromium-headless-shell": (
+        "chrome-headless-shell-win64/chrome-headless-shell.exe",
+        "chrome-headless-shell-linux64/chrome-headless-shell",
+        "chrome-headless-shell-mac-arm64/chrome-headless-shell",
+        "chrome-headless-shell-mac-x64/chrome-headless-shell"),
+}
+
+
+def _playwright_browser_installed(name: str, location: str) -> bool:
+    """True only when the launchable binary exists, never on a partial download."""
     path = Path(location)
     if not path.is_dir():
         return False
-    if (path / "INSTALLATION_COMPLETE").is_file():
+    if any((path / relative).is_file()
+           for relative in _PLAYWRIGHT_BROWSER_EXECUTABLES.get(name, ())):
         return True
-    try:
-        return any(path.iterdir())
-    except OSError:
-        return False
+    # Unknown layout from a newer Playwright: trust only the completion marker.
+    return (path / "INSTALLATION_COMPLETE").is_file()
 
 
 async def _preflight_playwright(workspace_path: str) -> tuple[bool, str]:
@@ -821,9 +832,19 @@ async def _preflight_playwright(workspace_path: str) -> tuple[bool, str]:
     if _extract_exit_code(dry_run) != 0:
         lowered = dry_run.lower()
         if "unknown option" in lowered or "unknown command" in lowered:
+            if os.getenv("ARC_PLAYWRIGHT_AUTO_INSTALL", "1").strip().lower() in {"0", "false", "no", "off"}:
+                return False, (
+                    "This Playwright version does not support `install --dry-run`, so "
+                    "browser presence cannot be verified. Run `npx playwright install "
+                    "chromium chromium-headless-shell` in backend/, then re-run."
+                )
+            install_output = await _execute_web_test_command(
+                "npx playwright install chromium chromium-headless-shell",
+                cwd=backend_path, timeout=600.0)
             return True, (
                 "Playwright runner is available; this Playwright version does not "
-                "support `install --dry-run`, so browser presence was not checked."
+                "support `install --dry-run`. Browsers were installed, but presence "
+                "remains UNVERIFIED.\n" + install_output[-4000:]
             )
         return False, (
             "Playwright preflight could not query browser install locations. "
@@ -835,13 +856,29 @@ async def _preflight_playwright(workspace_path: str) -> tuple[bool, str]:
     required = {name: path for name, path in locations.items()
                 if name in _PLAYWRIGHT_REQUIRED_BROWSERS}
     if not required:
-        return True, (
-            "Playwright runner is available; browser install paths were not reported "
-            "by this Playwright version, so no browser check was possible."
-        )
+        # Never pass silently: a skipped check is the failure mode we are fixing.
+        if os.getenv("ARC_PLAYWRIGHT_AUTO_INSTALL", "1").strip().lower() in {"0", "false", "no", "off"}:
+            return False, (
+                "Playwright browser install paths were not reported by this Playwright "
+                "version, so browser presence cannot be verified. Run `npx playwright "
+                "install chromium chromium-headless-shell` in backend/, then re-run."
+            )
+        await _execute_web_test_command(
+            "npx playwright install chromium chromium-headless-shell",
+            cwd=backend_path, timeout=600.0)
+        recheck = await _execute_web_test_command(
+            "npx playwright install --dry-run", cwd=backend_path, timeout=60.0)
+        locations = _playwright_install_locations(recheck)
+        required = {name: path for name, path in locations.items()
+                    if name in _PLAYWRIGHT_REQUIRED_BROWSERS}
+        if not required:
+            return True, (
+                "Playwright browser paths are not reported by this version; install "
+                "was forced, browser presence remains UNVERIFIED."
+            )
 
     missing = {name: path for name, path in required.items()
-               if not _playwright_browser_installed(path)}
+               if not _playwright_browser_installed(name, path)}
     if not missing:
         return True, (
             "Playwright preflight passed: runner and Chromium browsers are installed: "
@@ -852,8 +889,9 @@ async def _preflight_playwright(workspace_path: str) -> tuple[bool, str]:
         return False, (
             "Playwright browser(s) required for E2E are missing:\n"
             f"{detail}\n\n"
-            "Run `npx playwright install chromium` in backend/, or unset "
-            "ARC_PLAYWRIGHT_AUTO_INSTALL=0 to let the runner install them automatically."
+            "Run `npx playwright install chromium chromium-headless-shell` in "
+            "backend/, or unset ARC_PLAYWRIGHT_AUTO_INSTALL=0 to let the runner install "
+            "them automatically."
         )
 
     install_output = await _execute_web_test_command(
@@ -868,7 +906,7 @@ async def _preflight_playwright(workspace_path: str) -> tuple[bool, str]:
         )
 
     still_missing = {name: path for name, path in required.items()
-                     if not _playwright_browser_installed(path)}
+                     if not _playwright_browser_installed(name, path)}
     if still_missing:
         return False, (
             "Playwright reported a successful install but these browser(s) are still missing:\n"
@@ -879,6 +917,28 @@ async def _preflight_playwright(workspace_path: str) -> tuple[bool, str]:
         "Playwright preflight installed missing browser(s): "
         + ", ".join(sorted(missing)) + f"\n{install_output[-4000:]}"
     )
+
+
+_PLAYWRIGHT_MIN_TIMEOUT_MS = 30_000
+
+
+async def _ensure_playwright_timeouts(workspace_path: str) -> str:
+    """The scaffold ships timeout: 5000, shorter than a cold Vite first paint."""
+    target = Path(workspace_path) / "backend" / "playwright.config.js"
+    if not target.is_file():
+        return "No backend/playwright.config.js; timeout left unchanged."
+    source = target.read_text(encoding="utf-8")
+    updated, count = re.subn(
+        r"(\btimeout:\s*)(\d{3,5})(\s*,)",
+        lambda match: (match.group(1)
+                       + str(max(int(match.group(2)), _PLAYWRIGHT_MIN_TIMEOUT_MS))
+                       + match.group(3)),
+        source, count=1)
+    if not count:
+        return "Playwright timeout not found; left unchanged (check the config manually)."
+    if updated != source:
+        target.write_text(updated, encoding="utf-8")
+    return f"Playwright test timeout set to >= {_PLAYWRIGHT_MIN_TIMEOUT_MS} ms."
 
 
 async def _start_backend_runtime(
@@ -1129,6 +1189,8 @@ class WebAppType(AppTypeHandler):
             return True, "Playwright preflight already passed for this dependency set."
         ok, detail = await _preflight_playwright(self.workspace_path)
         if ok:
+            timeout_detail = await _ensure_playwright_timeouts(self.workspace_path)
+            detail = f"{detail}\n{timeout_detail}"
             self._playwright_ready = True
         await self._log("System", detail, "ok" if ok else "error")
         return ok, detail
@@ -1292,7 +1354,7 @@ class WebAppType(AppTypeHandler):
 
         try:
             result_body = await _execute_web_test_command(
-                execution["command"] + (" --max-failures=1" if normalized_type == "e2e" else ""),
+                execution["command"],
                 cwd=execution["working_directory"],
                 extra_env=e2e_runtime_env if normalized_type == "e2e" else None,
             )
@@ -1452,7 +1514,7 @@ class WebAppType(AppTypeHandler):
                     f"STDERR:\n{backend_startup_detail or 'No startup detail recorded.'}\n",
                 )
 
-            playwright_command = "npx playwright test --max-failures=1"
+            playwright_command = "npx playwright test"
             if execution.get("resolved_targets"):
                 playwright_command += " " + " ".join(execution["resolved_targets"])
             playwright_result = await _execute_web_test_command(

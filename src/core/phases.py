@@ -536,7 +536,21 @@ class WorkflowPhaseRunner:
                                         ("\n".join(summary_lines) if passed else summarize_batch_output(output, max_lines=45)),
                                         status="ok" if passed else "error", node_id=node_id)
                         if not passed:
-                            from app_type_handler.test_results import repair_execution_feedback
+                            from app_type_handler.test_results import (
+                                environment_blocker, repair_execution_feedback)
+                            blocker = environment_blocker(output)
+                            if blocker:
+                                await self._log(
+                                    "TestDrivenDeveloper",
+                                    f"flow> {kind} blocked by environment: {blocker}. "
+                                    "No repair round consumed and no code was changed; "
+                                    "fix the environment, then re-run this node.",
+                                    status="error", node_id=node_id)
+                                self._update_node_session(node_id, {"tdd_codegen": {
+                                    "status": "environment_blocked",
+                                    "blocker": blocker,
+                                    "failed_test_types": [kind]}})
+                                return False
                             repair_feedback = repair_execution_feedback(output)
                             failures.append(kind + ": " + repair_feedback
                                             + "\nSource paths: " + json.dumps(feedback_source_paths(Path(self.workspace_path), repair_feedback)))
