@@ -923,22 +923,39 @@ _PLAYWRIGHT_MIN_TIMEOUT_MS = 30_000
 
 
 async def _ensure_playwright_timeouts(workspace_path: str) -> str:
-    """The scaffold ships timeout: 5000, shorter than a cold Vite first paint."""
+    """Scaffold timeout is 5000 and `expect` still defaults to 5000; both are short."""
     target = Path(workspace_path) / "backend" / "playwright.config.js"
     if not target.is_file():
         return "No backend/playwright.config.js; timeout left unchanged."
     source = target.read_text(encoding="utf-8")
+    notes: list[str] = []
+    # Anchor to the top-level config entry so nested `timeout:` values in `use:`
+    # or `projects:` are never rewritten, and accept 10_000 style numbers.
     updated, count = re.subn(
-        r"(\btimeout:\s*)(\d{3,5})(\s*,)",
+        r"^([ \t]{2}timeout:\s*)([\d_]+)(\s*,)",
         lambda match: (match.group(1)
-                       + str(max(int(match.group(2)), _PLAYWRIGHT_MIN_TIMEOUT_MS))
+                       + str(max(int(match.group(2).replace("_", "")),
+                                 _PLAYWRIGHT_MIN_TIMEOUT_MS))
                        + match.group(3)),
-        source, count=1)
-    if not count:
-        return "Playwright timeout not found; left unchanged (check the config manually)."
+        source, count=1, flags=re.MULTILINE)
+    if count:
+        notes.append(f"Playwright test timeout set to >= {_PLAYWRIGHT_MIN_TIMEOUT_MS} ms.")
+    else:
+        notes.append("Top-level Playwright timeout not found; left unchanged (check the config manually).")
+    if "expect:" not in updated:
+        injected = re.sub(
+            r"^([ \t]{2})use:\s*\{",
+            lambda match: (f"{match.group(1)}expect: {{ timeout: 10000 }},\n"
+                           f"{match.group(1)}use: {{"),
+            updated, count=1, flags=re.MULTILINE)
+        if injected != updated:
+            updated = injected
+            notes.append("Playwright expect timeout set to 10000 ms.")
+        else:
+            notes.append("No top-level `use:` block found; expect timeout left unchanged.")
     if updated != source:
         target.write_text(updated, encoding="utf-8")
-    return f"Playwright test timeout set to >= {_PLAYWRIGHT_MIN_TIMEOUT_MS} ms."
+    return " ".join(notes)
 
 
 async def _start_backend_runtime(

@@ -2,10 +2,11 @@
 
 
 from .common import structured_contract_policy
+from .testing_examples import BENCH_DOM_CONTRACT
 
 
 def get_system_prompt() -> str:
-    return """Complete the existing frontend for this requirement first.
+    return BENCH_DOM_CONTRACT + """Complete the existing frontend for this requirement first.
 Parent layout nodes receive frontend source only. Related database contracts and fixed runtime signatures are
 sufficient for normal wiring; request implementation source only when needed.
 Extend existing pages/components; mount new UI in the real router/parent.

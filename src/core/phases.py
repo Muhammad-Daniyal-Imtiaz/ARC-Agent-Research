@@ -617,6 +617,33 @@ class WorkflowPhaseRunner:
             context_pipeline.cache.invalidate_file_layers(node_id)
             if final_ok:
                 break
+        if final_ok:
+            import os
+            bench_repo = os.getenv("ARC_BENCH_REPO", "").strip()
+            if bench_repo:
+                from arcbench_agent_runtime.bench_harness import (
+                    append_bench_record, run_bench_suite)
+                from core.config import get_web_base_url
+                report = await run_bench_suite(
+                    bench_repo=bench_repo,
+                    test_dir=Path(bench_repo) / "arc-bench" / "keep" / "tests",
+                    base_url=get_web_base_url(),
+                    grep=node_id,
+                )
+                append_bench_record(
+                    self.workspace_path,
+                    {"node": node_id,
+                     **{key: value for key, value in report.items() if key != "output"}},
+                )
+                if report["pass_rate"] < 1.0:
+                    await self._log(
+                        "TestDrivenDeveloper",
+                        f"flow> official bench {node_id}: "
+                        f"{report['passed']}/{report['total']} "
+                        f"({report['pass_rate']:.0%}) in {report['elapsed_s']}s. "
+                        "Not converged.",
+                        status="error", node_id=node_id)
+                    return False
         await self._log("TestDrivenDeveloper",
                         "flow> Node passed build and all scheduled test layers." if final_ok else
                         f"flow> TDD exhausted {TDD_MAX_CALLS} validation rounds. Last failure:\n{validation_feedback}",
