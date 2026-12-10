@@ -153,6 +153,9 @@ async def _stream_chat_completion(client: Any, request: dict[str, Any], *, stage
     model = payload.get("model")
     usage: dict[str, Any] = {}
     refusal: str | None = None
+    chunks = 0
+    reasoning_chars = 0
+    last_progress = started
 
     async def open_stream(body: dict[str, Any]) -> Any:
         """Wait for the response headers, bounded by the idle deadline."""
@@ -198,6 +201,9 @@ async def _stream_chat_completion(client: Any, request: dict[str, Any], *, stage
             delta = choice.get("delta") or {}
             if delta.get("refusal"):
                 refusal = delta["refusal"]
+            reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+            if isinstance(reasoning, str) and reasoning:
+                reasoning_chars += len(reasoning)
             text = delta.get("content")
             if text:
                 if first_token_at is None:
@@ -209,6 +215,17 @@ async def _stream_chat_completion(client: Any, request: dict[str, Any], *, stage
                 pieces.append(text)
             if choice.get("finish_reason"):
                 finish_reason = choice["finish_reason"]
+        chunks += 1
+        now = time.monotonic()
+        if now - last_progress >= 60.0:
+            # Reasoning models stream thinking deltas long before the first answer
+            # character, so silence in the content stream is not a stalled socket.
+            last_progress = now
+            log_model_event(
+                f"stream progress: {len(''.join(pieces))} content char(s), "
+                f"{reasoning_chars} reasoning char(s), {chunks} chunk(s), "
+                f"{now - started:.0f}s elapsed",
+                stage=stage, workspace_root=workspace_root)
     content = "".join(pieces)
     if finish_reason is None:
         # A dropped stream ends without finish_reason. Treat that as a transport
