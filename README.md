@@ -236,6 +236,8 @@ Every model call is bounded so a stalled provider cannot silently hang a compila
 
 Every attempt opens a new client and a new connection. A request cancelled by the watchdog can leave a half-open keep-alive socket behind; reusing it makes the next retry hang for its whole timeout instead of reaching a healthy backend.
 
+Chat-completion requests are streamed and reassembled locally (`stream=True` + `include_usage`). A non-streamed response must arrive as one body after the whole generation: the gateway keeps billing while the client connection stays silent, and multi-minute write batches never reach the client. Streaming lets long generations arrive token by token and logs the first-token latency.
+
 When a DESIGN model request exhausts its transport budget, the DESIGN call is retried (after a short backoff) with the next of its three allowed calls instead of aborting the whole compilation.
 
 Each start, retry and terminal failure is written to the workspace `.arc/debug.log` under the `[Model]` tag, including elapsed time and the timeout/retry settings in effect.

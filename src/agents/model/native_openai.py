@@ -69,29 +69,31 @@ class NativeOpenAIModel:
                     options["reasoning_effort"] = effort
                 if os.getenv("ARC_OPENAI_DISABLE_THINKING", "").lower() in {"1", "true", "yes"}:
                     options["extra_body"] = {"thinking": {"type": "disabled"}}
-                request = dict(model=config.model_name, messages=messages, stream=False, **options)
+                request = dict(model=config.model_name, messages=messages, stream=True, **options)
                 log_path = _log_input(stage, workspace_root, request, config.api_mode, config.base_url)
 
-                async def chat_attempt() -> Any:
+                async def chat_attempt() -> dict[str, Any]:
                     async with openai.AsyncOpenAI(**client_kwargs()) as client:
-                        return await client.chat.completions.create(**request)
+                        return await _stream_chat_completion(
+                            client, request, stage=stage, workspace_root=log_root)
 
                 response = await retry_model_call(
                     chat_attempt, stage=stage, workspace_root=log_root)
                 _log_output(log_path, response, stage=stage)
-                if not response.choices:
+                choices = response.get("choices") or []
+                if not choices:
                     raise ValueError("Model returned no chat completion choices")
-                message = response.choices[0].message
-                if message.refusal:
-                    raise ValueError(f"Model refused the request: {message.refusal}")
-                if response.choices[0].finish_reason == "length":
+                message = choices[0].get("message") or {}
+                if message.get("refusal"):
+                    raise ValueError(f"Model refused the request: {message['refusal']}")
+                if choices[0].get("finish_reason") == "length":
                     raise ValueError(f"Model output truncated (finish_reason=length); inspect {log_path}")
-                if not message.content:
+                if not message.get("content"):
                     raise ValueError(f"Model returned empty content; inspect {log_path}")
                 log_model_event(
                     f"request complete in {time.monotonic() - started:.1f}s",
                     stage=stage, workspace_root=log_root)
-                return message.content
+                return message["content"]
             options = {"reasoning": {"effort": effort}} if effort else {}
             request = dict(model=config.model_name, input=messages, stream=False, **options)
             log_path = _log_input(stage, workspace_root, request, config.api_mode, config.base_url)
@@ -121,6 +123,75 @@ class NativeOpenAIModel:
             if wrapped is exc:
                 raise
             raise wrapped from exc
+
+
+async def _stream_chat_completion(client: Any, request: dict[str, Any], *, stage: str,
+                                  workspace_root: str | None) -> dict[str, Any]:
+    """Consume a streamed chat completion and rebuild the equivalent completion payload.
+
+    The gateway does not hold a silent non-streaming connection open until a long
+    generation finishes: the request keeps generating (and billing) while the
+    client receives nothing, then the body never arrives. Streaming keeps bytes
+    flowing from the first token, so multi-minute write batches survive, and the
+    first-token log line makes a genuinely stalled generation visible.
+    """
+    payload = dict(request)
+    payload["stream"] = True
+    payload["stream_options"] = {"include_usage": True}
+    started = time.monotonic()
+    pieces: list[str] = []
+    first_token_at: float | None = None
+    finish_reason: str | None = None
+    model = payload.get("model")
+    usage: dict[str, Any] = {}
+    refusal: str | None = None
+    try:
+        stream = await client.chat.completions.create(**payload)
+    except openai.BadRequestError:
+        # Some compatible gateways reject stream_options; keep streaming, skip usage.
+        payload.pop("stream_options", None)
+        log_model_event(
+            "gateway rejected stream_options; streaming without usage reporting",
+            stage=stage, workspace_root=workspace_root, status="warning")
+        stream = await client.chat.completions.create(**payload)
+    async for chunk in stream:
+        data = chunk.model_dump(mode="json") if hasattr(chunk, "model_dump") else chunk
+        if not isinstance(data, dict):
+            continue
+        model = data.get("model") or model
+        if data.get("usage"):
+            usage = data["usage"]
+        for choice in data.get("choices") or []:
+            delta = choice.get("delta") or {}
+            if delta.get("refusal"):
+                refusal = delta["refusal"]
+            text = delta.get("content")
+            if text:
+                if first_token_at is None:
+                    first_token_at = time.monotonic()
+                    log_model_event(
+                        f"first streamed token after {first_token_at - started:.1f}s "
+                        f"(streaming keeps the connection alive during long generations)",
+                        stage=stage, workspace_root=workspace_root)
+                pieces.append(text)
+            if choice.get("finish_reason"):
+                finish_reason = choice["finish_reason"]
+    content = "".join(pieces)
+    if finish_reason is None:
+        # A dropped stream ends without finish_reason. Treat that as a transport
+        # failure so the retry policy can try again instead of trusting half JSON.
+        stripped = content.rstrip()
+        if not stripped.endswith(("]", "}")):
+            raise TimeoutError(
+                f"streamed response ended without finish_reason after {time.monotonic() - started:.1f}s "
+                f"({len(content)} chars received)")
+    return {
+        "object": "chat.completion",
+        "model": model,
+        "choices": [{"index": 0, "finish_reason": finish_reason,
+                     "message": {"role": "assistant", "content": content, "refusal": refusal}}],
+        "usage": usage,
+    }
 
 
 def _sse_text(payload: str) -> str:
