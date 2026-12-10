@@ -136,6 +136,7 @@ ARC_DEBUG=0
 
 # Optional: model request watchdog (defaults shown)
 ARC_MODEL_TIMEOUT_SECONDS=600
+ARC_MODEL_IDLE_TIMEOUT_SECONDS=300
 ARC_MODEL_TOTAL_TIMEOUT_SECONDS=
 ARC_MODEL_MAX_RETRIES=3
 
@@ -230,6 +231,7 @@ Set this in your `.env` file (see Configuration section above).
 Every model call is bounded so a stalled provider cannot silently hang a compilation stage:
 
 - `ARC_MODEL_TIMEOUT_SECONDS` (default `600`) limits one transport attempt.
+- `ARC_MODEL_IDLE_TIMEOUT_SECONDS` (default `300`, `0` disables) cancels an attempt that returns no response headers or no stream data for that long. A stream that is still producing tokens keeps running until the per-attempt timeout, so a slow-but-live answer is never truncated just because it is long.
 - `ARC_MODEL_TOTAL_TIMEOUT_SECONDS` (optional) limits the whole request, retries included. When unset it is derived from the attempt policy (`attempts x per-attempt + backoff`, e.g. `4 x 600s`), so every allowed attempt gets a full window.
 - `ARC_MODEL_MAX_RETRIES` (default `3`) controls retries after the first attempt for timeout, connection, `429` and `5xx` failures.
 - `ARC_MODEL_RETRY_BACKOFF_SECONDS` / `ARC_MODEL_RETRY_BACKOFF_MAX_SECONDS` (defaults `2` / `30`) control backoff.
@@ -237,6 +239,8 @@ Every model call is bounded so a stalled provider cannot silently hang a compila
 Every attempt opens a new client and a new connection. A request cancelled by the watchdog can leave a half-open keep-alive socket behind; reusing it makes the next retry hang for its whole timeout instead of reaching a healthy backend.
 
 Chat-completion requests are streamed and reassembled locally (`stream=True` + `include_usage`). A non-streamed response must arrive as one body after the whole generation: the gateway keeps billing while the client connection stays silent, and multi-minute write batches never reach the client. Streaming lets long generations arrive token by token and logs the first-token latency.
+
+In this gateway the failure mode is binary: an attempt either starts delivering quickly or never delivers at all, while the provider still bills the generated tokens. Successful attempts observed here finished within 236 s; stalled attempts stayed silent until the watchdog fired. The idle watchdog therefore costs a stalled worker ~5 minutes instead of a full per-attempt window, and the retry lands on a new connection.
 
 When a DESIGN model request exhausts its transport budget, the DESIGN call is retried (after a short backoff) with the next of its three allowed calls instead of aborting the whole compilation.
 

@@ -13,6 +13,12 @@ from openai import APIConnectionError, APIStatusError
 # the per-attempt default must cover a slow-but-healthy answer, not just a dead
 # socket. The total budget is derived from this value and the retry count below.
 DEFAULT_MODEL_TIMEOUT_SECONDS = 600.0
+# A streamed response either starts delivering promptly or never delivers at all:
+# every successful attempt in this project finished within 236s, while every
+# stalled attempt stayed completely silent until the watchdog killed it. A short
+# idle deadline therefore turns a dead worker into a cheap retry instead of a
+# full per-attempt wait, without truncating a slow-but-live stream.
+DEFAULT_MODEL_IDLE_TIMEOUT_SECONDS = 300.0
 DEFAULT_MODEL_MAX_RETRIES = 3
 DEFAULT_MODEL_RETRY_BACKOFF_SECONDS = 2.0
 DEFAULT_MODEL_RETRY_BACKOFF_MAX_SECONDS = 30.0
@@ -40,6 +46,16 @@ def model_timeout_seconds() -> float:
     """Per-attempt model request timeout; bounds every single transport attempt."""
     return _env_number(
         "ARC_MODEL_TIMEOUT_SECONDS", DEFAULT_MODEL_TIMEOUT_SECONDS, minimum=1.0, maximum=3600.0)
+
+
+def model_idle_timeout_seconds() -> float:
+    """Maximum silence tolerated inside one attempt (no headers, no stream data).
+
+    ``0`` disables the idle watchdog and leaves only the per-attempt timeout.
+    """
+    return _env_number(
+        "ARC_MODEL_IDLE_TIMEOUT_SECONDS", DEFAULT_MODEL_IDLE_TIMEOUT_SECONDS,
+        minimum=0.0, maximum=3600.0)
 
 
 def model_total_timeout_seconds() -> float:

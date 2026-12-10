@@ -1,6 +1,7 @@
 """Model requests using the native OpenAI SDK."""
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -11,8 +12,9 @@ from typing import Any
 
 import openai
 from agents.model.retries import (
-    log_model_event, model_max_retries, model_timeout_seconds,
-    model_total_timeout_seconds, retry_model_call, without_sdk_retries,
+    log_model_event, model_idle_timeout_seconds, model_max_retries,
+    model_timeout_seconds, model_total_timeout_seconds, retry_model_call,
+    without_sdk_retries,
 )
 
 from agents.model.openai_api_adapter import (
@@ -59,6 +61,7 @@ class NativeOpenAIModel:
         log_model_event(
             f"request start model={config.model_name} mode={config.api_mode} "
             f"attempts={retries + 1} per_attempt_timeout={timeout:g}s "
+            f"idle_timeout={model_idle_timeout_seconds():g}s "
             f"total_timeout={model_total_timeout_seconds():g}s",
             stage=stage, workspace_root=log_root)
         try:
@@ -134,27 +137,57 @@ async def _stream_chat_completion(client: Any, request: dict[str, Any], *, stage
     client receives nothing, then the body never arrives. Streaming keeps bytes
     flowing from the first token, so multi-minute write batches survive, and the
     first-token log line makes a genuinely stalled generation visible.
+
+    The idle watchdog cancels an attempt that produces no bytes for
+    ``ARC_MODEL_IDLE_TIMEOUT_SECONDS``. Only the idle window is short; a stream
+    that is still producing tokens may run until the per-attempt timeout.
     """
     payload = dict(request)
     payload["stream"] = True
     payload["stream_options"] = {"include_usage": True}
     started = time.monotonic()
+    idle = model_idle_timeout_seconds()
     pieces: list[str] = []
     first_token_at: float | None = None
     finish_reason: str | None = None
     model = payload.get("model")
     usage: dict[str, Any] = {}
     refusal: str | None = None
+
+    async def open_stream(body: dict[str, Any]) -> Any:
+        """Wait for the response headers, bounded by the idle deadline."""
+        create = client.chat.completions.create(**body)
+        if idle > 0:
+            return await asyncio.wait_for(create, timeout=idle)
+        return await create
+
     try:
-        stream = await client.chat.completions.create(**payload)
+        stream = await open_stream(payload)
     except openai.BadRequestError:
         # Some compatible gateways reject stream_options; keep streaming, skip usage.
         payload.pop("stream_options", None)
         log_model_event(
             "gateway rejected stream_options; streaming without usage reporting",
             stage=stage, workspace_root=workspace_root, status="warning")
-        stream = await client.chat.completions.create(**payload)
-    async for chunk in stream:
+        stream = await open_stream(payload)
+    except (TimeoutError, asyncio.TimeoutError) as exc:
+        raise TimeoutError(
+            f"no response headers within {idle:g}s; the gateway never started "
+            f"delivering this request") from exc
+    iterator = stream.__aiter__()
+    while True:
+        try:
+            if idle > 0:
+                chunk = await asyncio.wait_for(iterator.__anext__(), timeout=idle)
+            else:
+                chunk = await iterator.__anext__()
+        except StopAsyncIteration:
+            break
+        except (TimeoutError, asyncio.TimeoutError) as exc:
+            received = len("".join(pieces))
+            raise TimeoutError(
+                f"stream stalled: no data for {idle:g}s after {received} char(s) "
+                f"and {time.monotonic() - started:.1f}s") from exc
         data = chunk.model_dump(mode="json") if hasattr(chunk, "model_dump") else chunk
         if not isinstance(data, dict):
             continue
