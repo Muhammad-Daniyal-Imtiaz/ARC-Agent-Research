@@ -45,7 +45,7 @@ def _env_number(name: str, default: float, *, minimum: float, maximum: float) ->
 def model_timeout_seconds() -> float:
     """Per-attempt model request timeout; bounds every single transport attempt."""
     return _env_number(
-        "ARC_MODEL_TIMEOUT_SECONDS", DEFAULT_MODEL_TIMEOUT_SECONDS, minimum=1.0, maximum=3600.0)
+        "ARC_MODEL_TIMEOUT_SECONDS", DEFAULT_MODEL_TIMEOUT_SECONDS, minimum=1.0, maximum=14400.0)
 
 
 def model_idle_timeout_seconds() -> float:
@@ -73,10 +73,10 @@ def model_total_timeout_seconds() -> float:
             value = float(configured)
         except ValueError:
             value = -1.0
-        if 1.0 <= value <= 14400.0:
+        if 1.0 <= value <= 43200.0:
             return value
         logging.getLogger(__name__).warning(
-            "ARC_MODEL_TOTAL_TIMEOUT_SECONDS=%r is not a valid 1..14400 value; "
+            "ARC_MODEL_TOTAL_TIMEOUT_SECONDS=%r is not a valid 1..43200 value; "
             "deriving the budget from the attempt policy", configured)
     attempts = model_max_retries() + 1
     backoff = sum(retry_backoff_seconds(index) for index in range(attempts - 1))
