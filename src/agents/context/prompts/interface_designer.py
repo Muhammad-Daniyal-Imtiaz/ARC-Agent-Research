@@ -22,9 +22,12 @@ required. Backend skeletons may honestly return 501 until TDD, but frontend requ
 must already reach them. Do not simulate successful writes or replace requests with
 messages promising a future module. Keep runtime contracts in code only.
 Parent layouts may expose navigation for declared child requirements, whose leaf
-DESIGN must connect it. Screenshot-only/unowned actions must be omitted or visibly
-disabled with an unavailable explanation; never create dead active links or fake
-search/submit behavior. Preserve working unrelated actions.
+DESIGN must connect it. Screenshot-only/unowned actions must be omitted entirely.
+Never render a core action required by this requirement (create/edit/delete/search/
+save/close/submit/navigation controls named by the spec or bench contract) as
+disabled, inert, or "unavailable in this view". If the UI is visible, the action
+must work end-to-end through real handlers and the real API. Never create dead
+active links or fake search/submit behavior. Preserve working unrelated actions.
 Design a small semantic file structure as part of the code, not a separate document.
 For web, follow existing conventions: pages compose feature components and hooks;
 frontend/src/features/registration/{components,hooks,validation} is one option when

@@ -103,8 +103,16 @@ Note editor | a form, dialog or [role="dialog"] containing textbox Title and tex
 Pin on create | checkbox or switch named exactly Pin note, inside that editor
 Section | region/group named exactly Pinned notes / Other notes, or a section/aside/main/div/fieldset containing that exact heading, innermost, excluding header/footer/nav
 Note item | region/group named with the note title, or article/li/tr/[role=article]/[role=listitem]/[role=row] containing the exact title
-Notification | role="status" or role="alert" whose text is exactly e.g. Note deleted (+ optional Undo)
+Note actions menu | a button named More options on the note (focusable, Enter opens it); menu items have accessible names exactly Delete Note and Change labels
+Notification | role="status" or role="alert" whose text is exactly Note deleted (plus Undo) or Action undone; include Undo and Dismiss notification buttons
 Current page | aria-current="page" on the selected sidebar action
+
+HARD RULES (failures seen in baseline):
+- Core actions must be real and enabled. Never render Take a note, Search, Close, Pin note, or note actions as disabled/inert or with "unavailable in this view". Clicking Take a note must open the editor immediately.
+- View state must survive page.reload() (e.g. stay on Trash after reload). Persist the active view (sessionStorage is fine) and restore it on mount.
+- Search/filter input must clear on normal user input (including clearing to empty). Do not block onChange; a controlled value of "" must render "".
+- Notification text must match exactly (Note deleted / Action undone) and Undo/Dismiss must work.
+- After creating/editing/deleting, the visible note list must update without a manual full-page refresh.
 """
 
 
