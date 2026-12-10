@@ -9,8 +9,10 @@ from typing import Any, Awaitable, Callable, TypeVar
 
 from openai import APIConnectionError, APIStatusError
 
-DEFAULT_MODEL_TIMEOUT_SECONDS = 300.0
-DEFAULT_MODEL_TOTAL_TIMEOUT_SECONDS = 900.0
+# Reasoning models can spend several minutes producing one large write batch, so
+# the per-attempt default must cover a slow-but-healthy answer, not just a dead
+# socket. The total budget is derived from this value and the retry count below.
+DEFAULT_MODEL_TIMEOUT_SECONDS = 600.0
 DEFAULT_MODEL_MAX_RETRIES = 3
 DEFAULT_MODEL_RETRY_BACKOFF_SECONDS = 2.0
 DEFAULT_MODEL_RETRY_BACKOFF_MAX_SECONDS = 30.0
@@ -41,10 +43,28 @@ def model_timeout_seconds() -> float:
 
 
 def model_total_timeout_seconds() -> float:
-    """Wall-clock budget for one logical model request, including all retries."""
-    return _env_number(
-        "ARC_MODEL_TOTAL_TIMEOUT_SECONDS", DEFAULT_MODEL_TOTAL_TIMEOUT_SECONDS,
-        minimum=1.0, maximum=14400.0)
+    """Wall-clock budget for one logical model request, including all retries.
+
+    When no explicit total is configured, derive it from the attempt policy so
+    every allowed attempt gets a full per-attempt window. A fixed default that
+    was smaller than ``attempts * per_attempt`` silently collapsed retries (for
+    example 900s total with 300s attempts allowed only 3 of 4 attempts and cut
+    the last one short).
+    """
+    configured = os.getenv("ARC_MODEL_TOTAL_TIMEOUT_SECONDS", "").strip()
+    if configured:
+        try:
+            value = float(configured)
+        except ValueError:
+            value = -1.0
+        if 1.0 <= value <= 14400.0:
+            return value
+        logging.getLogger(__name__).warning(
+            "ARC_MODEL_TOTAL_TIMEOUT_SECONDS=%r is not a valid 1..14400 value; "
+            "deriving the budget from the attempt policy", configured)
+    attempts = model_max_retries() + 1
+    backoff = sum(retry_backoff_seconds(index) for index in range(attempts - 1))
+    return model_timeout_seconds() * attempts + backoff
 
 
 def model_max_retries() -> int:

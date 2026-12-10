@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import inspect
 import os
 from pathlib import Path
@@ -190,7 +191,18 @@ class InterfaceDesigner:
                 sessions.merge_node_session(node_id, {"design_codegen": {
                     "status": "transport_failed", "feedback": str(exc),
                     "transport_retries": transport_budget.get("retries", 0)}})
-                raise
+                if attempt >= DESIGN_MAX_CALLS:
+                    raise
+                # A transport watchdog expiry is not a semantic rejection: the
+                # provider may have been slow or briefly unavailable. Consume one
+                # of the remaining DESIGN calls instead of aborting the whole
+                # compilation, after a short backoff.
+                delay = float(min(20 * attempt, 60))
+                await self._log(
+                    f"flow> DESIGN transport failure on call {attempt}/{DESIGN_MAX_CALLS}; "
+                    f"retrying the design call in {delay:g}s instead of aborting the compile.",
+                    status="error", node_id=node_id)
+                await asyncio.sleep(delay)
             except Exception as exc:
                 feedback = str(exc)[:8000]
                 requested_files = list(dict.fromkeys([*requested_files, *feedback_source_paths(root, feedback)]))[:24]

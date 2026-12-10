@@ -12,7 +12,7 @@ from typing import Any
 import openai
 from agents.model.retries import (
     log_model_event, model_max_retries, model_timeout_seconds,
-    retry_model_call, without_sdk_retries,
+    model_total_timeout_seconds, retry_model_call, without_sdk_retries,
 )
 
 from agents.model.openai_api_adapter import (
@@ -44,7 +44,8 @@ class NativeOpenAIModel:
         log_root = str(workspace_root) if workspace_root else None
         log_model_event(
             f"request start model={config.model_name} mode={config.api_mode} "
-            f"attempts={retries + 1} per_attempt_timeout={timeout:g}s",
+            f"attempts={retries + 1} per_attempt_timeout={timeout:g}s "
+            f"total_timeout={model_total_timeout_seconds():g}s",
             stage=stage, workspace_root=log_root)
         try:
             async with openai.AsyncOpenAI(**kwargs) as client:

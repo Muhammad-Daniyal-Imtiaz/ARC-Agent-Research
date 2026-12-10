@@ -135,8 +135,8 @@ VISUAL_MODEL=
 ARC_DEBUG=0
 
 # Optional: model request watchdog (defaults shown)
-ARC_MODEL_TIMEOUT_SECONDS=300
-ARC_MODEL_TOTAL_TIMEOUT_SECONDS=900
+ARC_MODEL_TIMEOUT_SECONDS=600
+ARC_MODEL_TOTAL_TIMEOUT_SECONDS=
 ARC_MODEL_MAX_RETRIES=3
 
 # Optional: auto-install missing Playwright browsers before E2E (default: 1)
@@ -229,10 +229,12 @@ Set this in your `.env` file (see Configuration section above).
 
 Every model call is bounded so a stalled provider cannot silently hang a compilation stage:
 
-- `ARC_MODEL_TIMEOUT_SECONDS` (default `300`) limits one transport attempt.
-- `ARC_MODEL_TOTAL_TIMEOUT_SECONDS` (default `900`) limits the whole request, retries included.
+- `ARC_MODEL_TIMEOUT_SECONDS` (default `600`) limits one transport attempt.
+- `ARC_MODEL_TOTAL_TIMEOUT_SECONDS` (optional) limits the whole request, retries included. When unset it is derived from the attempt policy (`attempts x per-attempt + backoff`, e.g. `4 x 600s`), so every allowed attempt gets a full window.
 - `ARC_MODEL_MAX_RETRIES` (default `3`) controls retries after the first attempt for timeout, connection, `429` and `5xx` failures.
 - `ARC_MODEL_RETRY_BACKOFF_SECONDS` / `ARC_MODEL_RETRY_BACKOFF_MAX_SECONDS` (defaults `2` / `30`) control backoff.
+
+When a DESIGN model request exhausts its transport budget, the DESIGN call is retried (after a short backoff) with the next of its three allowed calls instead of aborting the whole compilation.
 
 Each start, retry and terminal failure is written to the workspace `.arc/debug.log` under the `[Model]` tag, including elapsed time and the timeout/retry settings in effect.
 
