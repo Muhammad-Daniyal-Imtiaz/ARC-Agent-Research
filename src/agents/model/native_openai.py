@@ -29,17 +29,31 @@ class NativeOpenAIModel:
         config = self.config
         timeout = model_timeout_seconds()
         retries = model_max_retries()
-        # Retries and timeouts are owned by retry_model_call so every attempt is
-        # logged and bounded; the SDK must not retry secretly underneath it.
-        kwargs: dict[str, Any] = {"max_retries": 0, "timeout": timeout}
-        if config.api_key:
-            kwargs["api_key"] = config.api_key
-        if config.base_url:
-            kwargs["base_url"] = config.base_url
-        # Use the SDK transport directly, including its HTTPX2 implementation
-        # when installed.
-        transport = getattr(openai, "DefaultAsyncHttpx2Client", openai.DefaultAsyncHttpxClient)
-        kwargs["http_client"] = transport()
+        attempt_count = {"n": 0}
+
+        def client_kwargs() -> dict[str, Any]:
+            # Retries and timeouts are owned by retry_model_call so every attempt
+            # is logged and bounded; the SDK must not retry secretly underneath
+            # it. Each attempt also gets a new client, and therefore a new
+            # connection pool: a request cancelled by the watchdog can leave a
+            # half-open keep-alive socket behind, and reusing that socket makes
+            # the retry hang for its whole timeout instead of reaching a healthy
+            # backend.
+            attempt_count["n"] += 1
+            log_model_event(
+                f"attempt {attempt_count['n']}: opening a fresh connection",
+                stage=stage, workspace_root=str(workspace_root) if workspace_root else None)
+            kwargs: dict[str, Any] = {"max_retries": 0, "timeout": timeout}
+            if config.api_key:
+                kwargs["api_key"] = config.api_key
+            if config.base_url:
+                kwargs["base_url"] = config.base_url
+            # Use the SDK transport directly, including its HTTPX2 implementation
+            # when installed.
+            transport = getattr(openai, "DefaultAsyncHttpx2Client", openai.DefaultAsyncHttpxClient)
+            kwargs["http_client"] = transport()
+            return kwargs
+
         started = time.monotonic()
         log_root = str(workspace_root) if workspace_root else None
         log_model_event(
@@ -48,53 +62,60 @@ class NativeOpenAIModel:
             f"total_timeout={model_total_timeout_seconds():g}s",
             stage=stage, workspace_root=log_root)
         try:
-            async with openai.AsyncOpenAI(**kwargs) as client:
-                effort = os.getenv("ARC_OPENAI_REASONING_EFFORT", "").strip()
-                if config.api_mode == "chat_completions":
-                    options: dict[str, Any] = {}
-                    if effort:
-                        options["reasoning_effort"] = effort
-                    if os.getenv("ARC_OPENAI_DISABLE_THINKING", "").lower() in {"1", "true", "yes"}:
-                        options["extra_body"] = {"thinking": {"type": "disabled"}}
-                    request = dict(model=config.model_name, messages=messages, stream=False, **options)
-                    log_path = _log_input(stage, workspace_root, request, config.api_mode, config.base_url)
-                    response = await retry_model_call(
-                        lambda: client.chat.completions.create(**request),
-                        stage=stage, workspace_root=log_root)
-                    _log_output(log_path, response, stage=stage)
-                    if not response.choices:
-                        raise ValueError("Model returned no chat completion choices")
-                    message = response.choices[0].message
-                    if message.refusal:
-                        raise ValueError(f"Model refused the request: {message.refusal}")
-                    if response.choices[0].finish_reason == "length":
-                        raise ValueError(f"Model output truncated (finish_reason=length); inspect {log_path}")
-                    if not message.content:
-                        raise ValueError(f"Model returned empty content; inspect {log_path}")
-                    log_model_event(
-                        f"request complete in {time.monotonic() - started:.1f}s",
-                        stage=stage, workspace_root=log_root)
-                    return message.content
-                options = {"reasoning": {"effort": effort}} if effort else {}
-                request = dict(model=config.model_name, input=messages, stream=False, **options)
+            effort = os.getenv("ARC_OPENAI_REASONING_EFFORT", "").strip()
+            if config.api_mode == "chat_completions":
+                options: dict[str, Any] = {}
+                if effort:
+                    options["reasoning_effort"] = effort
+                if os.getenv("ARC_OPENAI_DISABLE_THINKING", "").lower() in {"1", "true", "yes"}:
+                    options["extra_body"] = {"thinking": {"type": "disabled"}}
+                request = dict(model=config.model_name, messages=messages, stream=False, **options)
                 log_path = _log_input(stage, workspace_root, request, config.api_mode, config.base_url)
+
+                async def chat_attempt() -> Any:
+                    async with openai.AsyncOpenAI(**client_kwargs()) as client:
+                        return await client.chat.completions.create(**request)
+
                 response = await retry_model_call(
-                    lambda: client.responses.create(**request),
-                    stage=stage, workspace_root=log_root)
+                    chat_attempt, stage=stage, workspace_root=log_root)
                 _log_output(log_path, response, stage=stage)
-                if isinstance(response, str):
-                    log_model_event(
-                        f"request complete in {time.monotonic() - started:.1f}s",
-                        stage=stage, workspace_root=log_root)
-                    return _sse_text(response)
-                if response.status == "incomplete":
-                    raise ValueError(f"Model output incomplete: {response.incomplete_details}; inspect {log_path}")
-                if not response.output_text:
-                    raise ValueError(f"Model returned empty output; inspect {log_path}")
+                if not response.choices:
+                    raise ValueError("Model returned no chat completion choices")
+                message = response.choices[0].message
+                if message.refusal:
+                    raise ValueError(f"Model refused the request: {message.refusal}")
+                if response.choices[0].finish_reason == "length":
+                    raise ValueError(f"Model output truncated (finish_reason=length); inspect {log_path}")
+                if not message.content:
+                    raise ValueError(f"Model returned empty content; inspect {log_path}")
                 log_model_event(
                     f"request complete in {time.monotonic() - started:.1f}s",
                     stage=stage, workspace_root=log_root)
-                return response.output_text
+                return message.content
+            options = {"reasoning": {"effort": effort}} if effort else {}
+            request = dict(model=config.model_name, input=messages, stream=False, **options)
+            log_path = _log_input(stage, workspace_root, request, config.api_mode, config.base_url)
+
+            async def responses_attempt() -> Any:
+                async with openai.AsyncOpenAI(**client_kwargs()) as client:
+                    return await client.responses.create(**request)
+
+            response = await retry_model_call(
+                responses_attempt, stage=stage, workspace_root=log_root)
+            _log_output(log_path, response, stage=stage)
+            if isinstance(response, str):
+                log_model_event(
+                    f"request complete in {time.monotonic() - started:.1f}s",
+                    stage=stage, workspace_root=log_root)
+                return _sse_text(response)
+            if response.status == "incomplete":
+                raise ValueError(f"Model output incomplete: {response.incomplete_details}; inspect {log_path}")
+            if not response.output_text:
+                raise ValueError(f"Model returned empty output; inspect {log_path}")
+            log_model_event(
+                f"request complete in {time.monotonic() - started:.1f}s",
+                stage=stage, workspace_root=log_root)
+            return response.output_text
         except Exception as exc:
             wrapped = normalize_model_api_exception(exc, api_mode=config.api_mode, model=config.model_name)
             if wrapped is exc:

@@ -234,6 +234,8 @@ Every model call is bounded so a stalled provider cannot silently hang a compila
 - `ARC_MODEL_MAX_RETRIES` (default `3`) controls retries after the first attempt for timeout, connection, `429` and `5xx` failures.
 - `ARC_MODEL_RETRY_BACKOFF_SECONDS` / `ARC_MODEL_RETRY_BACKOFF_MAX_SECONDS` (defaults `2` / `30`) control backoff.
 
+Every attempt opens a new client and a new connection. A request cancelled by the watchdog can leave a half-open keep-alive socket behind; reusing it makes the next retry hang for its whole timeout instead of reaching a healthy backend.
+
 When a DESIGN model request exhausts its transport budget, the DESIGN call is retried (after a short backoff) with the next of its three allowed calls instead of aborting the whole compilation.
 
 Each start, retry and terminal failure is written to the workspace `.arc/debug.log` under the `[Model]` tag, including elapsed time and the timeout/retry settings in effect.
