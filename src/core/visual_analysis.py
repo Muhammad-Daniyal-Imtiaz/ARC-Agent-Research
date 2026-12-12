@@ -249,7 +249,9 @@ async def _request_visual_analysis(full_path: Path, workspace_root: str | None =
         for attempt in range(3):
             response = await asyncio.to_thread(
                 client.chat.completions.create,
-                model=_normalize_openai_model_name(os.environ.get("VISUAL_MODEL") or os.environ.get("MODEL", "")),
+                model=_normalize_openai_model_name(
+                    os.environ.get("VISUAL_MODEL")
+                    or "openai:deepseek-v4-flash-vision-exp"),
                 messages=messages,
                 response_format={"type": "json_schema", "json_schema": {
                     "name": "visual_analysis", "strict": True, "schema": VISUAL_ANALYSIS_SCHEMA,
