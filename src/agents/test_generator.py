@@ -65,7 +65,7 @@ class TestGenerator:
                  model: str | object | None = None, workspace_root: str | None = None,
                  requirement_path: str | None = None, app_type: str | None = None) -> None:
         self.log_cb = log_cb
-        self.model = model or os.environ.get("MODEL", "openai:gpt-5.4")
+        self.model = model or os.environ.get("MODEL", "openai:deepseek-v4-pro")
         self.workspace_root = workspace_root
         self.requirement_path = requirement_path or ""
         self.app_type = app_type

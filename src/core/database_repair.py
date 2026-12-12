@@ -128,7 +128,7 @@ async def repair_database(preparation, node_id, problem, tree, revision, runtime
             apply_sqlite_plan(scratch, candidate)
         return candidate, baseline, delta
 
-    model = create_arc_chat_model(os.environ.get("MODEL", "openai:gpt-5.4"))
+    model = create_arc_chat_model(os.environ.get("MODEL", "openai:deepseek-v4-pro"))
     _, (candidate, baseline, delta) = await preparation.designer._ask(model, "repair", {
         "requirement": runtime.traceability.get_requirement(node_id), "problem": problem,
         "missing_records": issues,

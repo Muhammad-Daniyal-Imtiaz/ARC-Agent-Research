@@ -99,7 +99,7 @@ class SharedPreparation:
         self.app_type = app_type
         self.log_cb = log_cb
         self.state_path = self.root / ".arc/shared/state.json"
-        self.model = os.environ.get("MODEL", "openai:gpt-5.4")
+        self.model = os.environ.get("MODEL", "openai:deepseek-v4-pro")
 
     async def _log(self, message: str, node_id: str) -> None:
         if self.log_cb:

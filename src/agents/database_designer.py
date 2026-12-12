@@ -403,7 +403,7 @@ class DatabaseDesigner:
         ensure_additive(applied, plan)
         if state.get("complete"):
             return plan
-        model = create_arc_chat_model(os.environ.get("MODEL", "openai:gpt-5.4"))
+        model = create_arc_chat_model(os.environ.get("MODEL", "openai:deepseek-v4-pro"))
 
         def persist():
             write_json_file(schema_path, {"key": key, "tables": plan["tables"]})

@@ -345,7 +345,7 @@ If no app package can be identified, set package_name to "UNKNOWN"."""
             from agents.model.factory import create_arc_chat_model
             from agents.model.native_openai import generate_text
             model = create_arc_chat_model(
-                getattr(self.interface_designer, "model", None) or os.environ.get("MODEL", "openai:gpt-5.4"))
+                getattr(self.interface_designer, "model", None) or os.environ.get("MODEL", "openai:deepseek-v4-pro"))
             result_text = await generate_text(
                 model, [
                     {"role": "system", "content": system_prompt},

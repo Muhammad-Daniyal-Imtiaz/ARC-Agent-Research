@@ -401,7 +401,7 @@ async def prepare_sql_database(preparation, tree, revision, runtime, *, commit=T
                     for path in (seed_path,) if path in existing_sql_files)):
             checkpoint.update({'schema_files': disk_schema, 'complete': False, 'issues': []})
         schema_files = checkpoint["schema_files"]
-        model = create_arc_chat_model(os.environ.get("MODEL", "openai:gpt-5.4"))
+        model = create_arc_chat_model(os.environ.get("MODEL", "openai:deepseek-v4-pro"))
         batches = tree.get("children") or []
         for index, subtree in enumerate(batches):
             if index < len(checkpoint["batches"]):
