@@ -11,8 +11,11 @@ from openai import APIConnectionError, APIStatusError
 
 # Reasoning models can spend several minutes producing one large write batch, so
 # the per-attempt default must cover a slow-but-healthy answer, not just a dead
-# socket. The total budget is derived from this value and the retry count below.
-DEFAULT_MODEL_TIMEOUT_SECONDS = 600.0
+# socket. The slowest healthy call in the validated Keep run took 799s, so the
+# ceiling sits at 1800s; a genuinely dead stream is still caught by the idle
+# watchdog long before this value matters. The total budget is derived from this
+# value and the retry count below.
+DEFAULT_MODEL_TIMEOUT_SECONDS = 1800.0
 # A streamed response either starts delivering promptly or never delivers at all:
 # every successful attempt in this project finished within 236s, while every
 # stalled attempt stayed completely silent until the watchdog killed it. A short
